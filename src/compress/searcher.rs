@@ -4,6 +4,11 @@ use anyhow::{ensure, Result};
 use mupdf::Document;
 use std::ops::RangeInclusive;
 
+enum Search {
+    Dpi { pages: u32 },
+    Quality,
+}
+
 pub(crate) fn compress_to_target_size(
     document: &Document,
     page_count: u32,
@@ -18,12 +23,13 @@ pub(crate) fn compress_to_target_size(
             dpi,
             quality,
             config.grayscale,
-            Some(tracker),
+            Some(limit),
+            tracker,
         )
     };
     if let Some((dpi, bytes)) = search_best(
         config.min_dpi..=config.max_dpi,
-        "DPI",
+        Search::Dpi { pages: page_count },
         limit,
         tracker,
         |dpi, tracker| render(dpi, config.jpeg_quality, tracker),
@@ -43,7 +49,7 @@ pub(crate) fn compress_to_target_size(
         tracker.emit("Trying lower JPEG quality...");
         if let Some((quality, bytes)) = search_best(
             low..=high,
-            "JPEG quality",
+            Search::Quality,
             limit,
             tracker,
             |quality, tracker| render(config.min_dpi, quality as u8, tracker),
@@ -60,31 +66,45 @@ pub(crate) fn compress_to_target_size(
 
 fn search_best(
     range: RangeInclusive<u32>,
-    label: &str,
+    search: Search,
     limit: u64,
     tracker: &mut CompressionProgressTracker,
-    mut render: impl FnMut(u32, &mut CompressionProgressTracker) -> Result<Vec<u8>>,
+    mut render: impl FnMut(u32, &mut CompressionProgressTracker) -> Result<Option<Vec<u8>>>,
 ) -> Result<Option<(u32, Vec<u8>)>> {
     let (mut low, mut high) = range.into_inner();
+    let label = match search {
+        Search::Dpi { .. } => "DPI",
+        Search::Quality => "JPEG quality",
+    };
     let mut best = None;
+    let mut probe = None;
     while low <= high {
-        let value = low + (high - low) / 2;
+        let value = probe.take().unwrap_or(low + (high - low) / 2);
         tracker.emit(&format!("Trying {label} {value}..."));
-        let bytes = render(value, tracker)?;
-        ensure!(!bytes.is_empty(), "No valid PDF output was generated.");
-        let size = bytes.len() as u64;
-        let verdict = if size <= limit {
-            "✓ within target".to_string()
-        } else {
+        let trial = render(value, tracker)?;
+        let fits = trial.filter(|bytes| bytes.len() as u64 <= limit);
+        let msg = if let Some(bytes) = &fits {
+            ensure!(!bytes.is_empty(), "No valid PDF output was generated.");
             format!(
-                "{:+.1}% over target",
-                (size - limit) as f64 / limit as f64 * 100.0
+                "{label} {value} → {} bytes (✓ within {limit} bytes)",
+                bytes.len()
             )
+        } else {
+            format!("{label} {value} → over target ({limit} bytes)")
         };
-        let msg = format!("{label} {value} → {size} bytes ({verdict}; limit {limit} bytes)");
         tracker.emit(&msg);
         tracker.log(&msg);
-        if size <= limit {
+        if let Some(bytes) = fits {
+            if let Search::Dpi { pages } = search {
+                let area_ratio = (f64::from(high) / f64::from(value)).powi(2);
+                if best.is_none()
+                    && high - value > 1
+                    && bytes.len() as f64 * area_ratio <= limit as f64
+                {
+                    probe = Some(high);
+                    tracker.extend_total(pages);
+                }
+            }
             best = Some((value, bytes));
             if value == high {
                 break;
@@ -108,8 +128,8 @@ mod tests {
     fn distinguishes_no_match_from_an_exact_fit() {
         let mut tracker = CompressionProgressTracker::new(4, None);
         for (limit, expected) in [(9, None), (10, Some(10)), (12, Some(12)), (13, Some(13))] {
-            let best = search_best(10..=13, "DPI", limit, &mut tracker, |n, _| {
-                Ok(vec![0; n as usize])
+            let best = search_best(10..=13, Search::Quality, limit, &mut tracker, |n, _| {
+                Ok(Some(vec![0; n as usize]))
             })
             .unwrap();
             assert_eq!(best.map(|(value, _)| value), expected);
@@ -117,8 +137,36 @@ mod tests {
     }
 
     #[test]
+    fn probes_upper_bound_and_resumes_search_if_projection_was_low() {
+        for (max_size, expected, attempts) in [(8, 20, 2), (12, 19, 5)] {
+            let mut tracker = CompressionProgressTracker::new(4, None);
+            let mut tried = Vec::new();
+            let best = search_best(
+                10..=20,
+                Search::Dpi { pages: 1 },
+                10,
+                &mut tracker,
+                |n, _| {
+                    tried.push(n);
+                    Ok(Some(vec![0; if n == 20 { max_size } else { 5 }]))
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(best.0, expected);
+            assert_eq!(&tried[..2], &[15, 20]);
+            assert_eq!(tried.len(), attempts);
+        }
+    }
+
+    #[test]
     fn rejects_empty_render() {
         let mut tracker = CompressionProgressTracker::new(1, None);
-        assert!(search_best(1..=1, "DPI", 1, &mut tracker, |_, _| Ok(vec![])).is_err());
+        assert!(
+            search_best(1..=1, Search::Quality, 1, &mut tracker, |_, _| Ok(Some(
+                vec![]
+            )))
+            .is_err()
+        );
     }
 }

@@ -6,7 +6,9 @@ use crate::config::{CompressionResult, CompressionTaskConfig};
 use anyhow::{Context, Result};
 use mupdf::Document;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
+use tempfile::NamedTempFile;
 
 /// Message variants for the progress callback.
 pub enum ProgressMsg<'a> {
@@ -61,6 +63,10 @@ impl CompressionProgressTracker {
         self.emit(message);
     }
 
+    fn skip(&mut self, count: u32) {
+        self.total = self.total.saturating_sub(count).max(self.current);
+    }
+
     /// Add renders for another search phase.
     pub fn extend_total(&mut self, additional_steps: u32) {
         self.total = self.total.saturating_add(additional_steps);
@@ -104,6 +110,7 @@ pub fn run_compression(
     task_config: &CompressionTaskConfig,
     progress_callback: Option<ProgressCallback>,
 ) -> Result<CompressionResult> {
+    task_config.validate()?;
     let original_size = fs::metadata(&task_config.input_path)
         .with_context(|| {
             format!(
@@ -126,8 +133,10 @@ pub fn run_compression(
             dpi,
             task_config.jpeg_quality,
             task_config.grayscale,
-            Some(&mut tracker),
-        )?;
+            None,
+            &mut tracker,
+        )?
+        .context("Unexpected size limit in fixed DPI mode")?;
         (dpi, task_config.jpeg_quality, bytes)
     } else if let Some(size_limit_bytes) = task_config.size_limit_bytes {
         searcher::compress_to_target_size(
@@ -141,7 +150,7 @@ pub fn run_compression(
         anyhow::bail!("Must provide either DPI or target size.")
     };
 
-    fs::write(&task_config.output_path, &output_bytes).with_context(|| {
+    write_pdf(&task_config.output_path, &output_bytes).with_context(|| {
         format!(
             "Failed to write output PDF: {}",
             task_config.output_path.display()
@@ -158,6 +167,14 @@ pub fn run_compression(
         original_size,
         output_size: output_bytes.len() as u64,
     })
+}
+
+fn write_pdf(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().context("Missing output directory")?;
+    let mut temp = NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.persist(path)?;
+    Ok(())
 }
 
 /// Worst-case number of trials for an inclusive binary search.

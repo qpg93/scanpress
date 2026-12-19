@@ -24,6 +24,35 @@ pub struct CompressionTaskConfig {
     pub max_dpi: u32,
 }
 
+impl CompressionTaskConfig {
+    /// Validate the compression settings and the final destination, including file aliases.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        match (self.dpi, self.size_limit_bytes) {
+            (None, None) => anyhow::bail!("Must provide either --dpi or --size."),
+            (Some(_), Some(_)) => anyhow::bail!("--dpi and --size are mutually exclusive."),
+            (Some(0), _) => anyhow::bail!("DPI must be a positive integer."),
+            (_, Some(0)) => anyhow::bail!("Target size must be positive."),
+            _ => {}
+        }
+        validate_dpi_range(self.min_dpi, self.max_dpi)?;
+        validate_jpeg_quality(self.jpeg_quality)?;
+        if self.output_path.try_exists()? {
+            if !self.output_path.is_file() {
+                anyhow::bail!(
+                    "Output is not a regular file: {}",
+                    self.output_path.display()
+                );
+            }
+            if same_file::is_same_file(&self.input_path, &self.output_path)? {
+                anyhow::bail!(
+                    "Output path cannot be the same as input path. Use a different filename."
+                )
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Result summary for a completed compression run.
 ///
 /// Returned by [`run_compression`](crate::run_compression) and displayed via
@@ -164,6 +193,7 @@ pub fn build_output_path(
 /// - DPI range is valid.
 /// - JPEG quality is in `1..=100`.
 /// - Output path does not match the input path.
+#[expect(clippy::too_many_arguments, reason = "Keep the public API compatible")]
 pub fn prepare_compression_task(
     pdf_path: impl AsRef<Path>,
     dpi: Option<u32>,
@@ -185,12 +215,6 @@ pub fn prepare_compression_task(
         anyhow::bail!("--dpi and --size are mutually exclusive.")
     }
 
-    if dpi == Some(0) {
-        anyhow::bail!("DPI must be a positive integer.")
-    }
-
-    validate_dpi_range(min_dpi, max_dpi)?;
-    let jpeg_quality = validate_jpeg_quality(quality)?;
     let size_limit_bytes = if has_size {
         Some(parse_size_to_bytes(size_text.unwrap())?)
     } else {
@@ -198,20 +222,18 @@ pub fn prepare_compression_task(
     };
     let output_path = build_output_path(&input_path, output, dpi, size_limit_bytes, grayscale)?;
 
-    if paths_refer_to_same_file(&input_path, &output_path)? {
-        anyhow::bail!("Output path cannot be the same as input path. Use a different filename.")
-    }
-
-    Ok(CompressionTaskConfig {
+    let config = CompressionTaskConfig {
         input_path,
         output_path,
         dpi,
         size_limit_bytes,
-        jpeg_quality,
+        jpeg_quality: quality,
         grayscale,
         min_dpi,
         max_dpi,
-    })
+    };
+    config.validate()?;
+    Ok(config)
 }
 
 /// Format a human-readable compression result summary with input/output
@@ -297,14 +319,6 @@ fn absolutize_path(path: &Path) -> anyhow::Result<PathBuf> {
     } else {
         Ok(std::env::current_dir()?.join(path))
     }
-}
-
-fn paths_refer_to_same_file(input_path: &Path, output_path: &Path) -> anyhow::Result<bool> {
-    let input = input_path.canonicalize()?;
-    let output = output_path
-        .canonicalize()
-        .unwrap_or_else(|_| output_path.to_path_buf());
-    Ok(input == output)
 }
 
 #[cfg(test)]

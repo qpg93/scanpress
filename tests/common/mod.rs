@@ -1,34 +1,31 @@
-use printpdf::lopdf::{dictionary, Document, Stream};
+use pdf_writer::{Content, Finish, Pdf, Rect, Ref};
 use std::path::Path;
 
 pub(crate) fn write_pdf(path: &Path, pages: usize) {
-    let mut doc = Document::with_version("1.5");
-    let root = doc.new_object_id();
-    let mut kids = Vec::new();
-    for i in 0..pages {
-        let mut content = String::from(
-            "1 0 0 rg 0 0 48 72 re f 0 1 0 rg 48 0 48 72 re f 0 0 1 rg 96 0 48 72 re f\n",
-        );
-        for x in (0..144).step_by(3) {
-            content.push_str(&format!("0 g {x} 0 1 24 re f\n"));
-        }
-        let stream = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
-        let height = 72 + i as i64;
-        let page = doc.add_object(dictionary! {
-            "Type" => "Page", "Parent" => root, "Resources" => dictionary! {},
-            "MediaBox" => vec![0.into(), 0.into(), 144.into(), height.into()],
-            "Contents" => stream,
-        });
-        kids.push(page.into());
+    let mut doc = Pdf::new();
+    let root = Ref::new(2);
+    doc.catalog(Ref::new(1)).pages(root);
+    let mut content = Content::new();
+    for (x, r, g, b) in [(0., 1., 0., 0.), (48., 0., 1., 0.), (96., 0., 0., 1.)] {
+        content
+            .set_fill_rgb(r, g, b)
+            .rect(x, 0., 48., 72.)
+            .fill_nonzero();
     }
-    doc.objects.insert(
-        root,
-        dictionary! {
-            "Type" => "Pages", "Count" => pages as i64, "Kids" => kids,
-        }
-        .into(),
-    );
-    let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => root});
-    doc.trailer.set("Root", catalog);
-    doc.save(path).unwrap();
+    content.set_fill_gray(0.);
+    for x in (0..144).step_by(3) {
+        content.rect(x as f32, 0., 1., 24.).fill_nonzero();
+    }
+    let stream = Ref::new(3);
+    doc.stream(stream, &content.finish());
+    let kids: Vec<_> = (0..pages).map(|i| Ref::new(4 + i as i32)).collect();
+    for (i, &id) in kids.iter().enumerate() {
+        let mut page = doc.page(id);
+        page.parent(root)
+            .media_box(Rect::new(0., 0., 144., 72. + i as f32))
+            .contents(stream);
+        page.resources().finish();
+    }
+    doc.pages(root).kids(kids).count(pages as i32);
+    std::fs::write(path, doc.finish()).unwrap();
 }

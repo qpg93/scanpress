@@ -1,23 +1,7 @@
-use crate::compress::renderer;
-use crate::compress::CompressionProgressTracker;
-use anyhow::{Context, Result};
+use super::{renderer, CompressionProgressTracker};
+use anyhow::Result;
 use mupdf::Document;
-use printpdf::{
-    ColorBits, ColorSpace, Image, ImageFilter, ImageTransform, ImageXObject, Mm, PdfDocument,
-    PdfDocumentReference, Px,
-};
-
-/// JPEG encoder writes `/ColorTransform 0` for RGB, but printpdf's DCT
-/// (JPEG) filter requires `/ColorTransform 1` for proper colour decoding.
-const COLOR_TRANSFORM_FIX: &[u8] = b"/ColorTransform 0";
-
-fn points_to_mm(points: f32) -> f32 {
-    if points <= 0.0 {
-        1.0
-    } else {
-        points * 25.4 / 72.0
-    }
-}
+use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref};
 
 pub(crate) fn build_pdf_bytes(
     document: &Document,
@@ -25,72 +9,56 @@ pub(crate) fn build_pdf_bytes(
     dpi: u32,
     quality: u8,
     grayscale: bool,
-    mut tracker: Option<&mut CompressionProgressTracker>,
-) -> Result<Vec<u8>> {
-    if page_count == 0 {
-        anyhow::bail!("Input PDF has no pages.")
-    }
+    limit: Option<u64>,
+    tracker: &mut CompressionProgressTracker,
+) -> Result<Option<Vec<u8>>> {
+    let mut pdf = Pdf::new();
+    let mut next_id = Ref::new(1);
+    let catalog = next_id.bump();
+    let pages = next_id.bump();
+    pdf.catalog(catalog).pages(pages);
+    let mut kids = Vec::new();
+    let name = Name(b"Im");
 
-    let mut output_doc: Option<PdfDocumentReference> = None;
-    for page_index in 0..page_count {
-        let jpeg =
-            renderer::render_page_to_jpeg(document, page_index as i32, dpi, quality, grayscale)?;
-        let page_width_mm = points_to_mm(jpeg.page_width_pt);
-        let page_height_mm = points_to_mm(jpeg.page_height_pt);
+    for index in 0..page_count {
+        let jpeg = renderer::render_page_to_jpeg(document, index as i32, dpi, quality, grayscale)?;
+        let (width, height) = (jpeg.page_width_pt, jpeg.page_height_pt);
+        let page_id = next_id.bump();
+        let image_id = next_id.bump();
+        let content_id = next_id.bump();
+        kids.push(page_id);
 
-        let image = Image::from(ImageXObject {
-            width: Px(jpeg.width as usize),
-            height: Px(jpeg.height as usize),
-            color_space: ColorSpace::Rgb,
-            bits_per_component: ColorBits::Bit8,
-            interpolate: true,
-            image_data: jpeg.bytes,
-            image_filter: Some(ImageFilter::DCT),
-            smask: None,
-            clipping_bbox: None,
-        });
+        let mut page = pdf.page(page_id);
+        page.parent(pages)
+            .media_box(Rect::new(0.0, 0.0, width, height))
+            .contents(content_id);
+        page.resources().x_objects().pair(name, image_id);
+        page.finish();
 
-        if output_doc.is_none() {
-            output_doc = Some(PdfDocument::empty("Compressed PDF"));
+        let mut image = pdf.image_xobject(image_id, &jpeg.bytes);
+        image.filter(Filter::DctDecode);
+        image
+            .width(i32::from(jpeg.width))
+            .height(i32::from(jpeg.height));
+        image.bits_per_component(8).interpolate(true);
+        if grayscale {
+            image.color_space().device_gray();
+        } else {
+            image.color_space().device_rgb();
         }
+        image.finish();
 
-        let doc = output_doc
-            .as_ref()
-            .context("Failed to create output PDF.")?;
-        let (pdf_page, layer) = doc.add_page(Mm(page_width_mm), Mm(page_height_mm), "Layer 1");
+        let mut content = Content::new();
+        content.transform([width, 0.0, 0.0, height, 0.0, 0.0]);
+        content.x_object(name);
+        pdf.stream(content_id, &content.finish());
 
-        image.add_to_layer(
-            doc.get_page(pdf_page).get_layer(layer),
-            ImageTransform {
-                translate_x: Some(Mm(0.0)),
-                translate_y: Some(Mm(0.0)),
-                rotate: None,
-                scale_x: Some(jpeg.page_width_pt / jpeg.width as f32),
-                scale_y: Some(jpeg.page_height_pt / jpeg.height as f32),
-                dpi: Some(72.0),
-            },
-        );
-
-        if let Some(t) = tracker.as_deref_mut() {
-            t.advance(&format!(
-                "Rendered page {} / {}",
-                page_index + 1,
-                page_count
-            ));
+        tracker.advance(&format!("Rendered page {} / {page_count}", index + 1));
+        if limit.is_some_and(|budget| pdf.len() as u64 > budget) {
+            tracker.skip(page_count - index - 1);
+            return Ok(None);
         }
     }
-
-    let mut pdf_bytes = output_doc
-        .context("Failed to create output PDF.")?
-        .save_to_bytes()
-        .context("Failed to generate output PDF.")?;
-
-    while let Some(pos) = pdf_bytes
-        .windows(COLOR_TRANSFORM_FIX.len())
-        .position(|w| w == COLOR_TRANSFORM_FIX)
-    {
-        pdf_bytes[pos + COLOR_TRANSFORM_FIX.len() - 1] = b'1';
-    }
-
-    Ok(pdf_bytes)
+    pdf.pages(pages).kids(kids).count(page_count as i32);
+    Ok(Some(pdf.finish()))
 }
