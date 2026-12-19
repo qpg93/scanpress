@@ -64,8 +64,8 @@ Use stable Rust via [rustup](https://rustup.rs/), a C/C++ toolchain, Make, and l
 # Debian / Ubuntu
 sudo apt-get install build-essential pkg-config clang libclang-dev libfontconfig-dev
 
-# macOS: install Xcode Command Line Tools, then
-brew install fontconfig
+# macOS: install Xcode Command Line Tools (font-kit uses Core Text)
+xcode-select --install
 ```
 
 ```bash

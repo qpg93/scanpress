@@ -26,7 +26,7 @@ The default tests run without external documents. Generate small fixtures with `
 - `src/compress/renderer.rs` — MuPDF page rendering and `jpeg-encoder` encoding.
 - `src/compress/pdf_builder.rs` — `pdf-writer` page/image objects, original point dimensions and early budget checks.
 - `src/compress/searcher.rs` — DPI search, upper-bound probe and JPEG quality fallback.
-- `.github/workflows/` — CI on pushes and PRs to `main`; release artifacts and checksums on `v*` tags.
+- `.github/workflows/` — CI on pushes and PRs to `main`; release artifacts and checksums on `v*` tags. Match the Cargo version to the tag. For a packaging-only retry, dispatch `release.yml` on `main` with the existing `tag`; do not move a published tag. Keep the Linux build on a compatible glibc baseline. macOS uses Core Text, not Homebrew fontconfig.
 
 ## Invariants
 
