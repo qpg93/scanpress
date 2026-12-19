@@ -1,126 +1,40 @@
-# ScanPress — Specification
+# ScanPress — implementation notes
 
-## 1. Overview
+The [README](README.md) defines the CLI behavior. This document describes the rendering and output contracts used by the library and CLI.
 
-A command-line tool for compressing scanned PDFs (image-based PDFs). Supports two compression modes: **target size** (auto-adjusts DPI and JPEG quality so the output fits within a size budget) and **fixed DPI** (re-samples pages at a specified DPI). Internally uses `mupdf` for page rendering, `image` for JPEG encoding, and `printpdf` for PDF reconstruction.
+## Task lifecycle
 
-**Tech stack:**
-- Rust 2021 edition
-- CLI: `clap` 4
-- Backend: `mupdf` 0.6, `image` 0.25, `printpdf` 0.7
-- Progress bar: `indicatif` 0.17
-- Testing: `tempfile`, `assert_cmd`, `predicates`
+1. `prepare_compression_task` resolves paths, validates the input extension and settings, and builds a `CompressionTaskConfig`. Exactly one of `dpi` and `size_limit_bytes` must be set. `--size` uses powers of 1024 and truncates fractional bytes.
+2. The CLI plans batch destinations before processing. A directory scan uses a sorted list of regular PDFs. With a directory root and `-o`, each output is relative to that root. Multiple positional files use only their generated filenames under `-o`.
+3. `run_compression` and `run_compression_new` validate the final task, including same-file checks. The latter also refuses to replace an existing destination. The CLI uses replacement only for a single positional input with an explicit output file.
+4. Open one MuPDF `Document` per input. Reject non-PDF content, password-required files and empty documents. Read the original file size for the result summary.
+5. Render at a fixed DPI or search for a complete PDF that meets the size limit. A failed search is an error, not an empty byte vector.
+6. Write the completed bytes to a `NamedTempFile` in the destination directory, then publish with `persist` or `persist_noclobber`. Only after publication report completion and return `CompressionResult`.
 
-## 2. Project Structure
+## Rendering and PDF assembly
 
-```
-scanpress/
-├── Cargo.toml
-├── src/
-│   ├── lib.rs                        # Library root, re-exports
-│   ├── bin/scanpress.rs              # CLI entry point
-│   ├── config.rs                     # Compression config, path building, validation, result formatting
-│   ├── compress/
-│   │   ├── mod.rs                    # Compression engine entry, ProgressTracker, re-exports
-│   │   ├── renderer.rs              # mupdf page rendering → JPEG encoding
-│   │   ├── pdf_builder.rs           # Sequential page rendering + printpdf PDF reconstruction
-│   │   └── searcher.rs              # DPI / JPEG quality binary search
-├── tests/
-│   ├── cli.rs                        # CLI argument tests (assert_cmd)
-│   ├── compression.rs                # Integration compression tests
-```
+`src/compress/renderer.rs` loads one page at a time. `Document` is not `Sync`; do not share it across rendering threads. Scale the visible page bounds from points to pixels by `dpi / 72`, checking the projected dimensions before allocating the RGB pixmap. Reject a render exceeding 100 million pixels or 65,535 pixels on either side.
 
-## 3. Core Data Structures
+- **Color:** pass the packed RGB samples directly to `jpeg-encoder` using 4:4:4 sampling. The SIMD feature selects supported CPU paths at runtime.
+- **Gray:** render the same RGB pixmap, then compact one luma byte per pixel into the front of its sample buffer. Use rounded BT.601 luma `(299R + 587G + 114B + 500) / 1000`. Encode only that prefix as a single-channel JPEG.
 
-### `CompressionTaskConfig` (config.rs)
-```rust
-input_path: PathBuf          // Input PDF path
-output_path: PathBuf         // Output PDF path
-dpi: Option<u32>             // None = target-size mode, Some = fixed DPI
-size_limit_bytes: Option<u64>  // None = fixed-DPI mode, Some = target size (bytes)
-jpeg_quality: u8             // JPEG quality 1–100
-grayscale: bool              // Whether to output grayscale
-min_dpi: u32                 // DPI search range lower bound
-max_dpi: u32                 // DPI search range upper bound
-```
+`src/compress/pdf_builder.rs` writes a `pdf-writer` image XObject per page with `/DCTDecode`, eight bits per component, and `/DeviceRGB` or `/DeviceGray` matching the encoded JPEG. Map the unit image to the page's width and height in points, not its rounded pixel dimensions. Keep the original page order. The output contains no reusable text layer, interactive forms, or document structure from the source.
 
-### `ProgressMsg` & `ProgressCallback` (compress/mod.rs)
-```rust
-pub enum ProgressMsg<'a> {
-    Label(&'a str),   // Updates the progress bar's current message
-    Line(&'a str),    // Prints a persistent line (e.g. above the bar)
-}
+## Size search
 
-pub type ProgressCallback = Box<dyn FnMut(u32, u32, ProgressMsg) + Send>;
-```
+`src/compress/searcher.rs` uses inclusive binary search. A trial can finish with PDF bytes, stop early because the assembled pages already exceed the budget, or fail with an error. Do not treat rendering errors as size misses.
 
-Binary search results are sent as both `Label` and `Line` so the user sees each trial verdict persistently.
+1. Search the DPI range at the requested quality. If a fitting candidate's size scaled by the ratio of pixel areas predicts that the upper bound will fit, try that bound early. If the prediction was optimistic, continue searching below it.
+2. Check the **finished** byte count against the limit: the page tree, cross-reference table and trailer also consume bytes. Only keep complete, nonempty candidates that fit. JPEG size need not increase monotonically; optimality is approximate, the size bound is exact.
+3. If no DPI fits, use the minimum DPI and search qualities below the requested one. The lower bound is 40 when starting at 40 or above, otherwise 1. Do not retry the failed starting quality.
+4. If no candidate fits, return `Unable to reach target size` without creating or replacing a PDF.
 
-### `CompressionResult` (config.rs)
-```rust
-input_path: PathBuf
-output_path: PathBuf
-selected_dpi: u32
-selected_quality: u8
-size_limit_bytes: Option<u64>
-original_size: u64
-output_size: u64
-// Methods: saved_bytes() -> i64, saved_ratio() -> f64
-```
+## Progress and errors
 
-## 4. Business Logic
+A `ProgressCallback` receives `(current, total, ProgressMsg)`. `Label` updates transient status; `Line` reports trial results. The tracker estimates page renders, removes skipped pages and accounts for extra probes and quality fallback. Its total can change. Completion is reported only on a successful write.
 
-### `config.rs` — Paths, Validation, Formatting
-- `build_output_path()` — Generate output path by mode (default naming rules)
-- `parse_size_to_bytes()` — Parse `"5MB"`, `"800KB"`, `"1.5MB"` etc.
-- `prepare_compression_task()` — Validate inputs and build task config
-- `format_result_summary()` — Format English result summary
-- `validate_dpi_range()` — Validate DPI range bounds
-- `clamp_jpeg_quality()` — Validate quality range
+The CLI uses stderr for progress and diagnostics and stdout for result summaries. A batch rejects duplicate planned destinations before processing, continues after individual file failures, prints counts, and exits unsuccessfully if any file failed.
 
-### `compress/` — Compression Engine
-- `run_compression(config, progress_callback)` — Core compression entry point
-- In-place BT.601 grayscale conversion (no extra allocation, rounded luma)
-- DPI auto-evaluation / JPEG quality auto-evaluation (binary search)
-- Progress messages emitted through `ProgressCallback` with two variants:
-  - `ProgressMsg::Label(&str)` — updates the progress bar's current message
-  - `ProgressMsg::Line(&str)` — prints a persistent line above the progress bar
-- Messages sent during compression:
-  - `"Starting PDF compression..."` at start (Label)
-  - `"Trying DPI {n}..."` before each binary-search trial (Label)
-  - `"DPI {n} → {:.2} MB ({:+.1}% over {:.2} MB) — over target"` when trial exceeds target (Line + Label)
-  - `"DPI {n} → {:.2} MB (✓ within {:.2} MB)"` when trial fits target (Line + Label)
-  - `"Trying JPEG quality {n}..."` before each quality trial (Label)
-  - `"Quality {n} → {:.2} MB ({:+.1}% over {:.2} MB) — over target"` when quality trial exceeds target (Line + Label)
-  - `"Quality {n} → {:.2} MB (✓ within {:.2} MB)"` when quality trial fits target (Line + Label)
-  - `"Rendered page X / Y"` per page rendered (Label)
-  - `"Trying lower JPEG quality..."` entering quality fallback (Label)
-  - `"Compression complete"` at end (Label)
+## Verification
 
-### `bin/scanpress.rs` — CLI Progress Output
-- Uses `indicatif::ProgressBar` for a tqdm-style progress bar on stdout
-- Bar template: `[{bar:40}] {percent:>3}% | {elapsed_precise} | {msg}`
-- `ProgressMsg::Line` messages are printed via `bar.suspend(|| eprintln!(...))` — persistent above the bar
-- `ProgressMsg::Label` messages update the bar's `{msg}` field
-- Page-level rendering advances the bar; binary-search phase trial results appear as persistent lines above the bar
-- After compression, bar finishes and final result summary is printed on stdout
-
-## 5. Build & Run
-
-```bash
-./build.sh release         # optimized (production)
-./build.sh debug           # unoptimized (development)
-cargo build                                    # Compile (debug)
-cargo test                                     # Run tests
-cargo run --bin scanpress -- --help       # CLI help
-```
-
-## 6. Test Coverage
-
-| Location      | Count | Coverage                          |
-|---------------|-------|-----------------------------------|
-| compress/mod.rs | 4   | Binary search estimates, progress tracker, progress totals |
-| compress/searcher.rs | 3 | Target size rejection, quality fallback range |
-| config.rs     | ~15   | Size parsing, quality validation, DPI validation, path building, prepare checks, result formatting |
-| tests/cli.rs  | ~13   | CLI argument parsing (assert_cmd) |
-| tests/compression.rs | ~20 | Compression integration (multi-page PDF), output naming, size parsing, quality validation |
+`tests/common/mod.rs` generates deterministic colored pages with different dimensions. `tests/pipeline.rs` reopens the resulting PDFs with MuPDF and checks page geometry, channel values, fallback, early termination, failure safety and aliases. `tests/cli.rs` covers argument errors, batch discovery, output layout and exit status. See [AGENTS.md](AGENTS.md) for the exact commands.

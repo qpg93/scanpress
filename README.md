@@ -1,182 +1,106 @@
 # ScanPress
 
-A command-line tool for compressing scanned PDFs (image-based PDFs). It re-renders each page as a bitmap, encodes it as JPEG, and rebuilds a new PDF — reducing file size while preserving acceptable readability.
+ScanPress is a local command-line tool for shrinking scanned PDFs on Linux and macOS. Choose a resolution or a maximum file size. It renders each page, encodes it as a JPEG, and writes a new PDF with the same page order and physical dimensions.
 
-Use cases: passports, ID cards, paper documents composed primarily of scanned images.
+**Keep the original.** The result contains images, not searchable text, vector objects, editable forms, signatures, or annotation data. Password-required PDFs are rejected. A file that is already compact can grow, especially at high DPI.
 
-Not suitable for: PDFs that must retain a searchable text layer, selectable text, vector graphics, annotations, forms, or other structured content.
+## Quick start
 
-## Features
-
-- Fixed-DPI compression — re-render pages at a specified DPI.
-- Target-size compression — automatically search for the optimal DPI to fit within a size budget.
-- Auto JPEG quality fallback — lowers quality if even the minimum DPI exceeds the target.
-- Grayscale mode — reduces file size further for text or document scans.
-- Custom JPEG quality, output path, and DPI search range.
-- Batch processing — compress multiple PDFs in one command.
-
-## Prerequisites
-
-Install the Rust toolchain via `rustup` (stable):
+Download the binary for your OS and CPU from [Releases](https://github.com/qpg93/scanpress/releases), rename it to `scanpress`, and make it executable with `chmod +x scanpress`. Alternatively, [build from source](#build-from-source).
 
 ```bash
-rustup default stable
-cargo --version
+./scanpress scan.pdf --dpi 200
+./scanpress scan.pdf --size 5MB --gray -o upload.pdf
+./scanpress scan.pdf --size 800KB --min-dpi 100 --max-dpi 250 --quality 80
+./scanpress --help
 ```
 
-This project uses the `mupdf` library — MuPDF source is bundled and compiled automatically during the build. No system dynamic libraries required.
+For general reading, start at **200 DPI** and the default JPEG quality of **75**. For an upload limit, use `--size`. Inspect small text, stamps, and photographs before submitting the result. Use `--gray` only if color is unimportant.
 
-**Platform support:** Linux and macOS are supported. Windows is not currently supported (requires `fontconfig`, which is not available on Windows).
+## Compression options
 
-## Build
+Specify exactly one of `--dpi` and `--size`.
+
+| Option | Behavior |
+| --- | --- |
+| `--dpi N` | Render once at a fixed positive resolution. No size limit. |
+| `--size SIZE` | Search for a PDF at or below the given byte budget. Accepts `B`, `KB`, `MB`, `GB` and decimals such as `1.5MB`. Units use powers of 1024. |
+| `--quality N` | JPEG quality from 1 to 100, default 75. In size mode this is the starting quality. |
+| `--gray` | Encode one grayscale channel instead of RGB. |
+| `--min-dpi N`, `--max-dpi N` | Inclusive search bounds for size mode, default 72–300. |
+| `-o PATH`, `--output PATH` | File for one positional input; directory for multiple inputs or `--dir`. |
+
+`--size` favors higher DPI at the requested quality. If no trial fits, ScanPress fixes the DPI at the minimum and lowers quality down to 40 (or 1 if you started below 40). A successful result never exceeds the budget. If no trial fits, ScanPress returns an error and leaves the destination untouched. JPEG sizes are not strictly monotonic, so the search does not guarantee the absolute highest possible DPI.
+
+For services that define 5 MB as exactly 5,000,000 bytes, use `--size 5000000B`. If memory is tight, reduce `--dpi` or `--max-dpi`. A single render is limited to 100 million pixels and 65,535 pixels per side.
+
+## Batch processing
 
 ```bash
-./build.sh release         # optimized (production)
-./build.sh debug           # unoptimized (development)
+./scanpress a.pdf b.pdf --size 5MB -o ./uploads
+./scanpress --dir ./scans --dpi 200
+./scanpress --dir ./scans --recursive --size 2MB --gray -o ./uploads
 ```
 
-Or use `cargo` directly:
+- Each file gets its own size budget. `--dir` cannot be combined with positional inputs. It always uses batch mode, even for one file.
+- `--recursive` preserves the input directory layout under `-o`. For instance, `scans/2025/a.pdf` becomes `uploads/2025/a.compressed.target-2.00MB-gray.pdf` in the last example.
+- Directory scans skip symlinks, names matching ScanPress's generated output patterns, and a nested output directory. Pass a generated PDF explicitly to process it again.
+- Multiple positional inputs share a flat output directory when `-o` is given. Duplicate output paths are rejected before processing. Use distinct names or `--dir --recursive` instead.
+- Per-file errors do not stop later files. The final summary shows successes and failures. **Any failure produces a nonzero exit status.** Summaries go to stdout; progress, trial results, and errors go to stderr.
+
+## Output safety and naming
+
+Without `-o`, results are written next to each input. For `scan.pdf`, examples are `scan.compressed.200dpi.pdf` and `scan.compressed.target-5.00MB-gray.pdf`. Target names use MB rounded to two decimals and do not include JPEG quality.
+
+**Batch outputs and automatically named outputs never replace existing files.** For one positional input, an explicit `-o file.pdf` allows replacing that file, but never the input itself. Use a different output path to keep both versions. The parent directory must exist for a single file; batch output directories are created as needed.
+
+ScanPress writes a temporary file in the destination directory before publishing the completed PDF. The summary reports the actual DPI, quality, original and output sizes, and bytes saved. A negative change means the output grew.
+
+## Build from source
+
+Use stable Rust via [rustup](https://rustup.rs/), a C/C++ toolchain, Make, and libclang. The `mupdf` crate builds bundled MuPDF sources; a separate MuPDF installation is not required. On Linux the executable also uses system fontconfig.
 
 ```bash
-cargo build --release      # binary at target/release/scanpress
-cargo build                # binary at target/debug/scanpress
+# Debian / Ubuntu
+sudo apt-get install build-essential pkg-config clang libclang-dev libfontconfig-dev
+
+# macOS: install Xcode Command Line Tools, then
+brew install fontconfig
 ```
-
-The `build.sh` script copies the binary to the project root and removes `target/`.
-
-## Usage
-
-Fixed-DPI compression:
 
 ```bash
-cargo run --bin scanpress -- input.pdf --dpi 200
+./build.sh release          # optimized executable at ./scanpress
+./build.sh debug            # development executable at ./scanpress
+./build.sh release --clean  # remove the local target/ after copying
+cargo build --release --locked  # executable at target/release/scanpress
 ```
 
-Target-size compression (auto-DPI search):
+The first build compiles native code and can take several minutes. Keep `target/` for faster rebuilds. Use a release build for actual compression or timing comparisons. Windows is not currently supported.
+
+## Performance snapshot
+
+One Linux x86-64 comparison against `2dab79c`, built with the same Rust toolchain and `cargo build --release --locked`. The executable went from **10,276,592 to 6,974,760 bytes** (32% smaller). The input was a synthetic three-page A4 scan with 200 DPI RGB images, text, and colored shapes. Times are medians of three runs per command, not general speed guarantees.
+
+| Options | Before | After | Selected DPI, before → after |
+| --- | ---: | ---: | ---: |
+| `--dpi 200` | 0.574 s | 0.361 s | 200 → 200 |
+| `--dpi 200 --gray` | 0.574 s | 0.257 s | 200 → 200 |
+| `--size 5MB` | 9.348 s | 1.614 s | 300 → 300 |
+| `--size 1MB` | 1.940 s | 1.623 s | 84 → 127 |
+
+The writer embeds JPEGs directly without a print-oriented color profile. Size trials stop as soon as the partial PDF is over budget. When the maximum DPI looks affordable, ScanPress tests it early and verifies the actual output length. The benefit depends on page content and the budget.
+
+## Testing and contributing
 
 ```bash
-cargo run --bin scanpress -- input.pdf --size 5MB
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo test --locked --release --test pipeline
 ```
 
-Specify output path:
-
-```bash
-cargo run --bin scanpress -- input.pdf --dpi 180 -o output.pdf
-```
-
-Grayscale mode:
-
-```bash
-cargo run --bin scanpress -- input.pdf --size 5MB --gray
-```
-
-Limit the DPI search range:
-
-```bash
-cargo run --bin scanpress -- input.pdf --size 5MB --min-dpi 100 --max-dpi 250
-```
-
-Or run the binary directly after building:
-
-```bash
-./target/release/scanpress input.pdf --dpi 200
-```
-
-Batch processing (multiple files or a directory):
-
-```bash
-# Multiple positional PDFs
-cargo run --bin scanpress -- a.pdf b.pdf c.pdf --size 5MB
-
-# Scan a directory for PDFs
-cargo run --bin scanpress -- --dir ./scans/ --dpi 200
-
-# Recursive scan (subdirectories included)
-cargo run --bin scanpress -- --dir ./scans/ --recursive --dpi 200
-
-# Batch with output directory
-cargo run --bin scanpress -- a.pdf b.pdf --dpi 200 -o ./output/
-```
-
-## Arguments
-
-- `pdf` — Input PDF file(s); pass multiple for batch processing.
-- `--dir DIR` — Scan a directory for PDF files instead of listing them.
-- `--recursive` — Recurse into subdirectories (requires `--dir`).
-- `--dpi DPI` — Fixed-DPI mode: re-render pages at the given DPI.
-- `--size SIZE` — Target-size mode: e.g. `5MB`, `800KB`, `1048576B`.
-- `--quality QUALITY` — JPEG quality, range `1–100`, default `75`.
-- `--gray` — Convert to grayscale for smaller output.
-- `-o OUTPUT` / `--output OUTPUT` — Output path (single file) or output directory (batch mode).
-- `--min-dpi MIN_DPI` — Minimum DPI for auto-search (default `72`).
-- `--max-dpi MAX_DPI` — Maximum DPI for auto-search (default `300`).
-
-`--dpi` and `--size` are mutually exclusive; one must be provided.
-`--dir` and positional `pdf` args are mutually exclusive.
-
-## Output Filename
-
-When `-o` is omitted, the tool auto-generates a filename beside the input:
-
-- Fixed-DPI mode: `{stem}.compressed.{dpi}dpi.pdf` (with `--gray`: `...gray.pdf`)
-- Target-size mode: `{stem}.compressed.target-{size:.2}MB.pdf` (with `--gray`: `...gray.pdf`)
-
-The tool refuses to overwrite the input file.
-
-## Output Summary
-
-After compression, a summary like this is printed:
-
-```text
-Input file: /path/to/input.pdf
-Output file: /path/to/output.pdf
-Actual DPI: 155
-Actual JPEG quality: 75
-Target limit: 5.00 MB
-Input size: 12.51 MB
-Output size: 4.96 MB
-Size change: 7.56 MB (60.38%)
-```
-
-`Target limit` appears only in `--size` mode.
-
-## How It Works
-
-Each page of the original PDF is rendered through MuPDF at the specified (or auto-selected) DPI. The resulting image is JPEG-encoded and embedded into a new PDF at the original page dimensions.
-
-In `--size` mode, a binary search finds the highest DPI that keeps the output within the target size. If even the minimum DPI exceeds the target, the tool fixes the DPI at its minimum and gradually lowers JPEG quality. If the target is too aggressive, an error is reported.
-
-## Quality Guidelines
-
-- `300 DPI` — good detail, larger files.
-- `200 DPI` — balanced clarity and size.
-- `150 DPI` — suitable for general viewing and submissions.
-- `72–120 DPI` — maximum compression, noticeable detail loss.
-
-## Caveats
-
-- Re-rendering destroys the original text layer, vector objects, annotations, and form structure.
-- Grayscale removes colour information — use only for black-and-white documents.
-- Target size is not a hard guarantee; the tool reports an error if the target cannot be met.
-- Always keep the original PDF in case the result is unsatisfactory.
-
-## CI / Automation
-
-This project uses GitHub Actions for continuous integration. On every push
-and pull request to `main`, the CI workflow runs:
-
-- `cargo fmt --check` — code formatting compliance
-- `cargo build` — compilation check
-- `cargo test --lib` — quick unit tests (excludes slow integration tests)
-
-## Contributing
-
-1. Ensure `cargo fmt --check` passes (formatting follows standard Rust style).
-2. Run `cargo test --lib` for quick feedback before opening a PR.
-3. All public API items must have `///` doc comments.
-4. No inline comments unless documenting public API behavior.
-5. CLI help text and error messages must be in English.
+The default suite generates small PDFs locally, including color, grayscale, multi-page, and password-protected cases. Legacy tests marked `#[ignore]` require private local fixtures and are not part of CI. Do not commit personal scans. See [AGENTS.md](AGENTS.md) for development conventions and [SPEC.md](SPEC.md) for pipeline details.
 
 ## License
 
-Licensed under the GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later). See [LICENSE](LICENSE) for the full license text.
+[GNU Affero General Public License v3.0 or later](LICENSE) (AGPL-3.0-or-later).
