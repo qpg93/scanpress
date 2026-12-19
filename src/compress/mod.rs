@@ -110,7 +110,29 @@ pub fn run_compression(
     task_config: &CompressionTaskConfig,
     progress_callback: Option<ProgressCallback>,
 ) -> Result<CompressionResult> {
+    compress(task_config, progress_callback, true)
+}
+
+/// Run compression without replacing an existing output, even if it appears during rendering.
+pub fn run_compression_new(
+    task_config: &CompressionTaskConfig,
+    progress_callback: Option<ProgressCallback>,
+) -> Result<CompressionResult> {
+    compress(task_config, progress_callback, false)
+}
+
+fn compress(
+    task_config: &CompressionTaskConfig,
+    progress_callback: Option<ProgressCallback>,
+    replace: bool,
+) -> Result<CompressionResult> {
     task_config.validate()?;
+    if !replace && task_config.output_path.try_exists()? {
+        anyhow::bail!(
+            "Output already exists: {}",
+            task_config.output_path.display()
+        );
+    }
     let original_size = fs::metadata(&task_config.input_path)
         .with_context(|| {
             format!(
@@ -150,7 +172,7 @@ pub fn run_compression(
         anyhow::bail!("Must provide either DPI or target size.")
     };
 
-    write_pdf(&task_config.output_path, &output_bytes).with_context(|| {
+    write_pdf(&task_config.output_path, &output_bytes, replace).with_context(|| {
         format!(
             "Failed to write output PDF: {}",
             task_config.output_path.display()
@@ -169,11 +191,15 @@ pub fn run_compression(
     })
 }
 
-fn write_pdf(path: &Path, bytes: &[u8]) -> Result<()> {
+fn write_pdf(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     let parent = path.parent().context("Missing output directory")?;
     let mut temp = NamedTempFile::new_in(parent)?;
     temp.write_all(bytes)?;
-    temp.persist(path)?;
+    if replace {
+        temp.persist(path)?;
+    } else {
+        temp.persist_noclobber(path)?;
+    }
     Ok(())
 }
 

@@ -14,13 +14,21 @@ pub const DEFAULT_MIN_QUALITY: u8 = 40;
 /// of `dpi` or `size_limit_bytes` must be `Some`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompressionTaskConfig {
+    /// Source PDF.
     pub input_path: PathBuf,
+    /// Destination PDF.
     pub output_path: PathBuf,
+    /// Fixed rendering resolution, or `None` for target-size mode.
     pub dpi: Option<u32>,
+    /// Maximum output length in target-size mode.
     pub size_limit_bytes: Option<u64>,
+    /// Requested JPEG quality in `1..=100`.
     pub jpeg_quality: u8,
+    /// Encode a single grayscale channel instead of RGB.
     pub grayscale: bool,
+    /// Inclusive lower bound for target-size searches.
     pub min_dpi: u32,
+    /// Inclusive upper bound for target-size searches.
     pub max_dpi: u32,
 }
 
@@ -59,12 +67,19 @@ impl CompressionTaskConfig {
 /// [`format_result_summary`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompressionResult {
+    /// Source PDF.
     pub input_path: PathBuf,
+    /// Completed PDF.
     pub output_path: PathBuf,
+    /// Rendering resolution used for the result.
     pub selected_dpi: u32,
+    /// JPEG quality used for the result.
     pub selected_quality: u8,
+    /// Requested byte budget, if any.
     pub size_limit_bytes: Option<u64>,
+    /// Source length in bytes.
     pub original_size: u64,
+    /// Completed file length in bytes.
     pub output_size: u64,
 }
 
@@ -127,9 +142,9 @@ pub fn parse_size_to_bytes(value: &str) -> anyhow::Result<u64> {
             }
 
             if let Ok(number) = number_text.parse::<f64>() {
-                let bytes_value = (number * factor as f64) as u64;
-                if number.is_finite() && bytes_value > 0 {
-                    return Ok(bytes_value);
+                let bytes_value = number * factor as f64;
+                if (1.0..u64::MAX as f64).contains(&bytes_value) {
+                    return Ok(bytes_value as u64);
                 }
             }
             break;
@@ -155,33 +170,24 @@ pub fn build_output_path(
     grayscale: bool,
 ) -> anyhow::Result<PathBuf> {
     if let Some(output_path) = output_path.filter(|value| !value.trim().is_empty()) {
-        return absolutize_path(&expand_home(output_path));
+        return resolve_path(output_path);
     }
 
     let gray_suffix = if grayscale { "-gray" } else { "" };
 
-    if let Some(size_limit_bytes) = size_limit_bytes {
-        let size_mb = size_limit_bytes as f64 / 1024.0 / 1024.0;
-        return Ok(input_path.with_file_name(format!(
-            "{}.compressed.target-{size_mb:.2}MB{gray_suffix}.pdf",
-            input_path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or("output")
-        )));
-    }
-
-    if let Some(dpi) = dpi {
-        return Ok(input_path.with_file_name(format!(
-            "{}.compressed.{dpi}dpi{gray_suffix}.pdf",
-            input_path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or("output")
-        )));
-    }
-
-    anyhow::bail!("No DPI provided — cannot auto-generate output filename.")
+    let mode = if let Some(bytes) = size_limit_bytes {
+        format!("target-{:.2}MB", bytes as f64 / 1_048_576.0)
+    } else if let Some(dpi) = dpi {
+        format!("{dpi}dpi")
+    } else {
+        anyhow::bail!("No DPI provided — cannot auto-generate output filename.")
+    };
+    let mut name = input_path
+        .file_stem()
+        .unwrap_or_else(|| "output".as_ref())
+        .to_os_string();
+    name.push(format!(".compressed.{mode}{gray_suffix}.pdf"));
+    Ok(input_path.with_file_name(name))
 }
 
 /// Validate all user-supplied inputs and produce a ready-to-use
@@ -236,6 +242,14 @@ pub fn prepare_compression_task(
     Ok(config)
 }
 
+fn format_size(bytes: u64) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{:.2} KB", bytes as f64 / 1024.0),
+        _ => format!("{:.2} MB", bytes as f64 / 1_048_576.0),
+    }
+}
+
 /// Format a human-readable compression result summary with input/output
 /// paths, selected DPI and JPEG quality, and size comparisons.
 pub fn format_result_summary(result: &CompressionResult) -> String {
@@ -247,24 +261,20 @@ pub fn format_result_summary(result: &CompressionResult) -> String {
     ];
 
     if let Some(size_limit_bytes) = result.size_limit_bytes {
-        lines.push(format!(
-            "Target limit: {:.2} MB",
-            size_limit_bytes as f64 / 1024.0 / 1024.0
-        ));
+        lines.push(format!("Target limit: {}", format_size(size_limit_bytes)));
     }
 
     lines.extend([
+        format!("Input size: {}", format_size(result.original_size)),
+        format!("Output size: {}", format_size(result.output_size)),
         format!(
-            "Input size: {:.2} MB",
-            result.original_size as f64 / 1024.0 / 1024.0
-        ),
-        format!(
-            "Output size: {:.2} MB",
-            result.output_size as f64 / 1024.0 / 1024.0
-        ),
-        format!(
-            "Size change: {:.2} MB ({:.2}%)",
-            result.saved_bytes() as f64 / 1024.0 / 1024.0,
+            "Size change: {}{} ({:.2}%)",
+            if result.output_size > result.original_size {
+                "-"
+            } else {
+                ""
+            },
+            format_size(result.original_size.abs_diff(result.output_size)),
             result.saved_ratio()
         ),
     ]);
@@ -273,7 +283,7 @@ pub fn format_result_summary(result: &CompressionResult) -> String {
 }
 
 fn resolve_input_pdf_path(pdf_path: &Path) -> anyhow::Result<PathBuf> {
-    let input_path = absolutize_path(&expand_home_path(pdf_path))?;
+    let input_path = resolve_path(pdf_path)?;
     if !input_path.is_file() {
         anyhow::bail!("Input PDF not found: {}", input_path.display())
     }
@@ -290,35 +300,15 @@ fn resolve_input_pdf_path(pdf_path: &Path) -> anyhow::Result<PathBuf> {
     Ok(input_path)
 }
 
-fn expand_home(value: &str) -> PathBuf {
-    if value == "~" {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home);
-        }
+/// Expand a leading `~` and resolve a path relative to the working directory.
+pub fn resolve_path(path: impl AsRef<Path>) -> anyhow::Result<PathBuf> {
+    let path = path.as_ref();
+    if let Ok(rest) = path.strip_prefix("~") {
+        let home =
+            std::env::home_dir().ok_or_else(|| anyhow::anyhow!("Home directory not found"))?;
+        return Ok(home.join(rest));
     }
-
-    if let Some(rest) = value.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-
-    PathBuf::from(value)
-}
-
-fn expand_home_path(value: &Path) -> PathBuf {
-    value
-        .to_str()
-        .map(expand_home)
-        .unwrap_or_else(|| value.to_path_buf())
-}
-
-fn absolutize_path(path: &Path) -> anyhow::Result<PathBuf> {
-    if path.is_absolute() {
-        Ok(path.to_path_buf())
-    } else {
-        Ok(std::env::current_dir()?.join(path))
-    }
+    Ok(std::path::absolute(path)?)
 }
 
 #[cfg(test)]
@@ -342,6 +332,7 @@ mod tests {
         assert!(parse_size_to_bytes("MB").is_err());
         assert!(parse_size_to_bytes("0MB").is_err());
         assert!(parse_size_to_bytes("abc").is_err());
+        assert!(parse_size_to_bytes("1e300GB").is_err());
     }
 
     #[test]

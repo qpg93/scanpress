@@ -1,5 +1,8 @@
+mod common;
+
 use assert_cmd::Command;
 use predicates::prelude::*;
+use std::fs;
 
 fn cmd() -> Command {
     Command::cargo_bin("scanpress").unwrap()
@@ -230,9 +233,6 @@ fn batch_processes_multiple_positional_pdfs() {
     fake_pdf(dir.path(), "b.pdf");
     fake_pdf(dir.path(), "c.pdf");
 
-    // PDFs are not valid MuPDF documents, so they will fail during
-    // compression. The test verifies the batch pipeline runs for each file
-    // and prints the summary.
     cmd()
         .arg(dir.path().join("a.pdf").to_str().unwrap())
         .arg(dir.path().join("b.pdf").to_str().unwrap())
@@ -240,16 +240,16 @@ fn batch_processes_multiple_positional_pdfs() {
         .arg("--dpi")
         .arg("200")
         .assert()
-        .success()
-        .stdout(predicate::str::contains("Batch complete"))
+        .failure()
+        .stdout(predicate::str::contains("0 succeeded, 3 failed"))
         .stderr(predicate::str::contains("Unable to open PDF"));
 }
 
 #[test]
-fn batch_processes_dir_pdfs() {
+fn batch_keeps_processing_after_a_failure() {
     let dir = tempfile::tempdir().unwrap();
     fake_pdf(dir.path(), "a.pdf");
-    fake_pdf(dir.path(), "b.pdf");
+    common::write_pdf(&dir.path().join("b.pdf"), 1);
 
     cmd()
         .arg("--dir")
@@ -257,24 +257,93 @@ fn batch_processes_dir_pdfs() {
         .arg("--dpi")
         .arg("200")
         .assert()
-        .success()
-        .stdout(predicate::str::contains("Batch complete"))
+        .failure()
+        .stdout(predicate::str::contains("1 succeeded, 1 failed"))
         .stderr(predicate::str::contains("Unable to open PDF"));
+    assert!(dir.path().join("b.compressed.200dpi.pdf").is_file());
 }
 
 #[test]
-fn batch_output_dir_is_created() {
+fn recursive_batch_preserves_subdirectories_and_refuses_replacement() {
     let dir = tempfile::tempdir().unwrap();
-    let out_dir = tempfile::tempdir().unwrap();
-    fake_pdf(dir.path(), "doc.pdf");
-    cmd()
+    let out = dir.path().join("out");
+    for name in ["a", "b"] {
+        let sub = dir.path().join(name);
+        fs::create_dir(&sub).unwrap();
+        common::write_pdf(&sub.join("doc.pdf"), 1);
+    }
+    let mut command = cmd();
+    command
         .arg("--dir")
-        .arg(dir.path().to_str().unwrap())
-        .arg("--dpi")
-        .arg("200")
-        .arg("--output")
-        .arg(out_dir.path().to_str().unwrap())
+        .arg(dir.path())
+        .args(["--recursive", "--dpi", "72", "-o"])
+        .arg(&out);
+    command
         .assert()
         .success()
-        .stdout(predicate::str::contains("Batch complete"));
+        .stdout(predicate::str::contains("2 succeeded, 0 failed"));
+    for name in ["a", "b"] {
+        assert!(out.join(name).join("doc.compressed.72dpi.pdf").is_file());
+    }
+    command
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("0 succeeded, 2 failed"))
+        .stderr(predicate::str::contains("already exists"));
+}
+
+#[test]
+fn positional_batch_rejects_collisions_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let mut command = cmd();
+    for name in ["a", "b"] {
+        let sub = dir.path().join(name);
+        fs::create_dir(&sub).unwrap();
+        let path = sub.join("doc.pdf");
+        common::write_pdf(&path, 1);
+        command.arg(path);
+    }
+    command
+        .args(["--dpi", "72", "-o"])
+        .arg(&out)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Multiple inputs"));
+    assert!(!out.exists());
+}
+
+#[test]
+fn batch_reports_unusable_output_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    common::write_pdf(&dir.path().join("doc.pdf"), 1);
+    let out = dir.path().join("not-a-directory");
+    fs::write(&out, "original").unwrap();
+    cmd()
+        .arg("--dir")
+        .arg(dir.path())
+        .args(["--dpi", "72", "-o"])
+        .arg(&out)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Cannot create output directory"));
+    assert_eq!(fs::read_to_string(out).unwrap(), "original");
+}
+
+#[test]
+fn only_explicit_single_file_output_allows_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("doc.pdf");
+    common::write_pdf(&input, 1);
+    let out = dir.path().join("doc.compressed.72dpi.pdf");
+    fs::write(&out, "original").unwrap();
+    cmd().arg(&input).args(["--dpi", "72"]).assert().failure();
+    assert_eq!(fs::read(&out).unwrap(), b"original");
+    cmd()
+        .arg(&input)
+        .args(["--dpi", "72", "-o"])
+        .arg(&out)
+        .assert()
+        .success();
+    assert!(fs::read(out).unwrap().starts_with(b"%PDF"));
 }
