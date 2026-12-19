@@ -24,6 +24,7 @@ pub enum ProgressMsg<'a> {
 /// - `msg`: the progress message (label update or persistent line).
 pub type ProgressCallback = Box<dyn FnMut(u32, u32, ProgressMsg) + Send>;
 
+/// Tracks completed page renders across compression attempts.
 pub struct CompressionProgressTracker {
     current: u32,
     total: u32,
@@ -31,6 +32,7 @@ pub struct CompressionProgressTracker {
 }
 
 impl CompressionProgressTracker {
+    /// Start tracking a run with an estimated number of renders.
     pub fn new(total: u32, callback: Option<ProgressCallback>) -> Self {
         Self {
             current: 0,
@@ -39,40 +41,55 @@ impl CompressionProgressTracker {
         }
     }
 
+    /// Update the current status label.
     pub fn emit(&mut self, message: &str) {
         if let Some(callback) = self.callback.as_deref_mut() {
             callback(self.current, self.total, ProgressMsg::Label(message));
         }
     }
 
+    /// Report a persistent status line.
     pub fn log(&mut self, message: &str) {
         if let Some(callback) = self.callback.as_deref_mut() {
             callback(self.current, self.total, ProgressMsg::Line(message));
         }
     }
 
+    /// Mark a page render as complete and update the label.
     pub fn advance(&mut self, message: &str) {
         self.current = self.current.saturating_add(1).min(self.total);
         self.emit(message);
     }
 
+    /// Add renders for another search phase.
     pub fn extend_total(&mut self, additional_steps: u32) {
         self.total = self.total.saturating_add(additional_steps);
     }
 
+    /// Report completion even if fewer trials were needed than estimated.
     pub fn finish(&mut self, message: &str) {
         self.current = self.total;
         self.emit(message);
     }
 }
 
+fn open_pdf(path: &Path) -> Result<(Document, u32)> {
+    let document =
+        Document::open(path).with_context(|| format!("Unable to open PDF: {}", path.display()))?;
+    anyhow::ensure!(document.is_pdf(), "Input is not a PDF: {}", path.display());
+    anyhow::ensure!(
+        !document.needs_password()?,
+        "PDF requires a password: {}",
+        path.display()
+    );
+    let count = document.page_count().context("Unable to read page count")?;
+    anyhow::ensure!(count > 0, "Input PDF has no pages.");
+    Ok((document, count as u32))
+}
+
+/// Return the page count of a readable, unlocked PDF.
 pub fn get_pdf_page_count(input_path: impl AsRef<Path>) -> Result<u32> {
-    let document = Document::open(input_path.as_ref())
-        .map_err(|e| anyhow::anyhow!("Unable to open PDF: {e}"))?;
-    document
-        .page_count()
-        .map(|c| c as u32)
-        .map_err(|e| anyhow::anyhow!("Unable to read page count: {e}"))
+    open_pdf(input_path.as_ref()).map(|(_, count)| count)
 }
 
 /// Run the full compression pipeline.
@@ -96,11 +113,7 @@ pub fn run_compression(
         })?
         .len();
 
-    let document = Document::open(task_config.input_path.as_path())
-        .with_context(|| format!("Unable to open PDF: {}", task_config.input_path.display()))?;
-    let page_count = document
-        .page_count()
-        .with_context(|| "Unable to read page count".to_string())? as u32;
+    let (document, page_count) = open_pdf(&task_config.input_path)?;
 
     let total = estimate_progress_total(task_config, page_count);
     let mut tracker = CompressionProgressTracker::new(total, progress_callback);
@@ -117,13 +130,11 @@ pub fn run_compression(
         )?;
         (dpi, task_config.jpeg_quality, bytes)
     } else if let Some(size_limit_bytes) = task_config.size_limit_bytes {
-        let fallback_steps = estimate_quality_progress_total(task_config, page_count);
         searcher::compress_to_target_size(
             &document,
             page_count,
             task_config,
             size_limit_bytes,
-            fallback_steps,
             &mut tracker,
         )?
     } else {
@@ -149,12 +160,9 @@ pub fn run_compression(
     })
 }
 
+/// Worst-case number of trials for an inclusive binary search.
 pub fn estimate_binary_search_attempts(min: u32, max: u32) -> u32 {
-    if min >= max {
-        return 1;
-    }
-    let range = max - min + 1;
-    (range - 1).ilog2() + 1
+    (u64::from(max.saturating_sub(min)) + 1).ilog2() + 1
 }
 
 fn estimate_progress_total(task_config: &CompressionTaskConfig, page_count: u32) -> u32 {
@@ -168,14 +176,6 @@ fn estimate_progress_total(task_config: &CompressionTaskConfig, page_count: u32)
     }
 }
 
-fn estimate_quality_progress_total(task_config: &CompressionTaskConfig, page_count: u32) -> u32 {
-    let (min_quality, max_quality) = searcher::quality_fallback_range(task_config.jpeg_quality);
-    page_count.saturating_mul(estimate_binary_search_attempts(
-        min_quality as u32,
-        max_quality as u32,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,6 +187,8 @@ mod tests {
         assert_eq!(estimate_binary_search_attempts(72, 300), 8);
         assert_eq!(estimate_binary_search_attempts(40, 75), 6);
         assert_eq!(estimate_binary_search_attempts(10, 10), 1);
+        assert_eq!(estimate_binary_search_attempts(10, 11), 2);
+        assert_eq!(estimate_binary_search_attempts(10, 13), 3);
     }
 
     #[test]
