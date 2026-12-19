@@ -1,5 +1,6 @@
 #!/bin/bash
-set -e
+set -eu
+cd "$(dirname "$0")"
 
 usage() {
   echo "Usage: $0 {release|debug} [--clean]"
@@ -10,18 +11,18 @@ usage() {
   exit 1
 }
 
-if [ -z "${1:-}" ]; then
+if [ -z "${1:-}" ] || [ "$#" -gt 2 ]; then
   usage
 fi
 
 MODE="$1"
 
-if [ "$MODE" = "--clean" ]; then
-  usage
-fi
-
 CLEAN=false
 if [ "${2:-}" = "--clean" ]; then
+  if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+    echo "Refusing to clean a custom CARGO_TARGET_DIR." >&2
+    exit 1
+  fi
   CLEAN=true
 elif [ -n "${2:-}" ]; then
   usage
@@ -29,18 +30,18 @@ fi
 
 case "$MODE" in
   release)
-    cargo build --release
-    cp target/release/scanpress .
+    cargo build --locked --release
     ;;
   debug)
-    cargo build
-    cp target/debug/scanpress .
+    cargo build --locked
     ;;
   *)
     usage
     ;;
 esac
 
+cp "${CARGO_TARGET_DIR:-target}/$MODE/scanpress" .
+
 if [ "$CLEAN" = true ]; then
-  rm -rf target/
+  cargo clean --locked --target-dir target
 fi

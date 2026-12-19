@@ -16,18 +16,23 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install system dependencies
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libfontconfig-dev
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libclang-dev libfontconfig-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
 
       - name: Check formatting
         run: cargo fmt --check
 
-      - name: Build
-        run: cargo build
+      - name: Lint library, CLI and tests
+        run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Run quick tests
-        run: cargo test --lib
+      - name: Check public API documentation
+        run: cargo doc --locked --no-deps --lib
+        env:
+          RUSTDOCFLAGS: -D warnings -D missing-docs
+
+      - name: Run unit and integration tests
+        run: cargo test --locked

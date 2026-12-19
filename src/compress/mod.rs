@@ -1,5 +1,8 @@
+/// PDF assembly and per-page size checks.
 pub mod pdf_builder;
+/// Sequential MuPDF rendering and JPEG encoding.
 pub mod renderer;
+/// Target-size DPI and quality selection.
 pub mod searcher;
 
 use crate::config::{CompressionResult, CompressionTaskConfig};
@@ -101,11 +104,11 @@ pub fn get_pdf_page_count(input_path: impl AsRef<Path>) -> Result<u32> {
 /// Run the full compression pipeline.
 ///
 /// Opens the input PDF, renders every page as a JPEG at the requested
-/// (or auto-selected) DPI, then assembles a new PDF and writes it to disk.
+/// (or auto-selected) DPI, then atomically replaces the destination with the
+/// completed PDF. Use [`run_compression_new`] to prohibit replacement.
 ///
-/// When a `size_limit_bytes` is set in the config, a binary search
-/// determines the highest DPI (and optionally the best JPEG quality) that
-/// keeps the output within the budget.
+/// In target-size mode the search favors high DPI at the requested JPEG
+/// quality. If no trial fits the byte budget, the destination is left alone.
 pub fn run_compression(
     task_config: &CompressionTaskConfig,
     progress_callback: Option<ProgressCallback>,

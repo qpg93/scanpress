@@ -12,12 +12,7 @@ jobs:
   build:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        include:
-          - os: ubuntu-latest
-            artifact_name: scanpress-linux-x86_64
-          - os: macos-latest
-            artifact_name: scanpress-macos-x86_64
+        os: [ubuntu-latest, macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -25,7 +20,7 @@ jobs:
       - name: Install system dependencies
         run: >
           if [ "$RUNNER_OS" = "Linux" ]; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq libfontconfig-dev;
+            sudo apt-get update -qq && sudo apt-get install -y -qq libclang-dev libfontconfig-dev;
           elif [ "$RUNNER_OS" = "macOS" ]; then
             brew install fontconfig;
           fi
@@ -34,12 +29,18 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build release
-        run: cargo build --release
+        id: binary
+        run: |
+          cargo build --locked --release
+          target/release/scanpress --version
+          arch=$(rustc -vV | awk '/^host:/ {split($2, a, "-"); print a[1]}')
+          os=$(printf '%s' "$RUNNER_OS" | tr '[:upper:]' '[:lower:]')
+          echo "name=scanpress-$os-$arch" >> "$GITHUB_OUTPUT"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact_name }}
+          name: ${{ steps.binary.outputs.name }}
           path: target/release/scanpress
 
   release:
@@ -60,6 +61,8 @@ jobs:
             name="${dir%/}"
             cp "$dir/scanpress" "release-files/$name"
           done
+          cd release-files
+          sha256sum scanpress-* > SHA256SUMS
 
       - name: Create release
         uses: softprops/action-gh-release@v2

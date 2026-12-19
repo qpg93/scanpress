@@ -4,6 +4,9 @@ target/
 # Built binary (copied by build.sh)
 /scanpress
 
+# Local-only PDF fixtures may contain sensitive documents
+/tests/fixtures/
+
 # Generated compressed PDF outputs
 *.compressed.*.pdf
 
