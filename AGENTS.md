@@ -26,7 +26,17 @@ The default tests run without external documents. Generate small fixtures with `
 - `src/compress/renderer.rs` — MuPDF page rendering and `jpeg-encoder` encoding.
 - `src/compress/pdf_builder.rs` — `pdf-writer` page/image objects, original point dimensions and early budget checks.
 - `src/compress/searcher.rs` — DPI search, upper-bound probe and JPEG quality fallback.
-- `.github/workflows/` — CI on pushes and PRs to `main`; release artifacts and checksums on `v*` tags. Match the Cargo version to the tag. For a packaging-only retry, dispatch `release.yml` on `main` with the existing `tag`; do not move a published tag. Keep the Linux build on a compatible glibc baseline. macOS uses Core Text, not Homebrew fontconfig.
+- `.github/workflows/` — `ci.yml` checks pushes and PRs to `main`; `release.yml` builds binaries and checksums on `v*` tags.
+
+## Versioning and releases
+
+**Pushing to `main` does not update GitHub Releases.** Commit and push coherent changes as work progresses. Group related commits into one release; do not tag every commit or backfill unused version numbers. When user-facing changes are ready, flag any gap between `main` and the latest release. If publication was not requested, propose the next version and ask before tagging.
+
+- While on `0.x`, use a patch bump for compatible fixes (`v0.2.0` → `v0.2.1`) and a minor bump for new features or changes to CLI/API behavior (`v0.2.x` → `v0.3.0`). Documentation-only changes normally need no release.
+- Before publishing, check `gh release list` and existing tags. Update `Cargo.toml` and `Cargo.lock` together, run the checks above, and confirm `./build.sh release` produces a `./scanpress --version` matching the intended tag without its `v` prefix.
+- Push the release commit, confirm CI passes, then create and push an annotated `vX.Y.Z` tag on that exact commit. Include all user-facing changes since the previous release and call out any upgrade steps in the release notes.
+- Follow the Release workflow through completion. Verify the intended stable version is Latest, all three binaries (Linux x86-64, macOS Intel and Apple Silicon) match `SHA256SUMS`, and the downloaded binary runs on a compatible host. Report the release URL. If pending or failed, report that status and the workflow URL instead of claiming publication.
+- For a packaging-only retry, run `gh workflow run release.yml --ref main -f tag=vX.Y.Z` with the existing tag. Never move a published tag. Keep the Linux build on a compatible glibc baseline. macOS uses Core Text, not Homebrew fontconfig.
 
 ## Invariants
 
